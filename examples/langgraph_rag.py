@@ -32,6 +32,8 @@ from rank_bm25 import BM25Okapi
 # ---------------------------------------------------------------------
 # 1. State
 # ---------------------------------------------------------------------
+# One retrieved chunk carried through the graph. allowed_roles is the ACL
+# metadata used to filter evidence before it can reach the generator.
 class Evidence(TypedDict):
     chunk_id: str
     source_id: str
@@ -40,6 +42,9 @@ class Evidence(TypedDict):
     allowed_roles: list[str]
 
 
+# One observability record per node: latency, evidence count, confidence,
+# model, token usage, and estimated cost. total=False because each node
+# records only the fields that apply to it.
 class TraceItem(TypedDict, total=False):
     node: str
     latency_ms: int
@@ -53,6 +58,9 @@ class TraceItem(TypedDict, total=False):
     fallback_used: bool
 
 
+# Shared graph state. Every node reads this state and returns a partial
+# update; LangGraph merges the update into the state for the next node.
+# attempt and total_cost are the loop and budget guards used by the router.
 class State(TypedDict):
     question: str
     user_id: str
@@ -71,6 +79,9 @@ class State(TypedDict):
 # MongoDB metadata, ChromaDB/pgvector/Qdrant, and ACL service.
 # ---------------------------------------------------------------------
 @dataclass
+# A source document chunk with its ACL roles. In a larger system these
+# chunks come from an ingestion pipeline and a vector store; here a small
+# in-memory collection keeps the flow runnable end to end.
 class DocumentChunk:
     chunk_id: str
     source_id: str
@@ -113,6 +124,8 @@ USER_ROLES: dict[str, list[str]] = {
 }
 
 
+# Role lookup for ACL filtering. Roles must come from the authenticated
+# session in a real service, never from the request body or the prompt.
 def get_user_roles(user_id: str) -> list[str]:
     return USER_ROLES.get(user_id, [])
 
@@ -120,6 +133,8 @@ def get_user_roles(user_id: str) -> list[str]:
 # ---------------------------------------------------------------------
 # 3. Embedding provider
 # ---------------------------------------------------------------------
+# Dense embedding client for the local Ollama server. Embeddings capture
+# meaning, so a query can match a chunk even when the exact words differ.
 class OllamaEmbeddingClient:
     def __init__(self, base_url: str = "http://localhost:11434", model: str = "nomic-embed-text") -> None:
         self.base_url = base_url
@@ -138,6 +153,8 @@ class OllamaEmbeddingClient:
         return data["embedding"]
 
 
+# Offline fallback used only when Ollama is unreachable. TF-IDF vectors are
+# keyword-weighted, not semantic embeddings, and the trace marks their use.
 class TfidfEmbeddingFallback:
     """
     Offline fallback only.
@@ -168,10 +185,13 @@ class TfidfEmbeddingFallback:
         return vector
 
 
+# Lowercase word tokens shared by BM25, the TF-IDF fallback, and grading.
 def tokenize(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", text.lower())
 
 
+# Cosine similarity between two vectors; returns 0.0 for empty vectors so
+# a failed embedding degrades ranking instead of crashing the request.
 def cosine_similarity(a: list[float], b: list[float]) -> float:
     va = np.array(a, dtype=float)
     vb = np.array(b, dtype=float)
@@ -184,6 +204,10 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
 # ---------------------------------------------------------------------
 # 4. Hybrid search service: dense + BM25 + RRF + ACL
 # ---------------------------------------------------------------------
+# Hybrid retrieval: dense embedding search for meaning plus BM25 for exact
+# terms (codes, names, numbers). Reciprocal Rank Fusion merges the two
+# ranked lists by rank position, so their different score scales never
+# need to be normalised against each other.
 class HybridSearchService:
     def __init__(self, documents: list[DocumentChunk]) -> None:
         self.documents = documents
@@ -204,6 +228,9 @@ class HybridSearchService:
     def _build_vectors(self) -> None:
         self.document_vectors = [self._embed(doc.text) for doc in self.documents]
 
+    # ACL filtering happens here, during retrieval: chunks the user's
+    # roles cannot access are excluded before grading and generation, so
+    # restricted text never enters the prompt or the trace evidence.
     def search(self, query: str, user_id: str, top_k: int = 5) -> list[Evidence]:
         roles = set(get_user_roles(user_id))
         allowed_indexes = [
@@ -245,6 +272,9 @@ class HybridSearchService:
 # ---------------------------------------------------------------------
 # 5. Evidence grader
 # ---------------------------------------------------------------------
+# Evidence quality score in [0, 1] from question-term coverage across the
+# retrieved chunks. The router uses this confidence to decide whether the
+# evidence is strong enough to answer from.
 class EvidenceGrader:
     def score(self, question: str, evidence: list[Evidence]) -> float:
         if not evidence:
@@ -271,6 +301,8 @@ class EvidenceGrader:
 # ---------------------------------------------------------------------
 # 6. LLM client
 # ---------------------------------------------------------------------
+# Generator client for the local Ollama server. Low temperature keeps the
+# answer close to the retrieved evidence instead of adding new content.
 class OllamaLLMClient:
     def __init__(self, base_url: str = "http://localhost:11434", model: str = "llama3.2:3b") -> None:
         self.base_url = base_url
@@ -307,6 +339,9 @@ class OllamaLLMClient:
         }
 
 
+# Offline fallback used only when Ollama is unreachable. It returns an
+# evidence sentence with its citation instead of generating new text, so
+# the flow stays runnable without inventing an answer.
 class ExtractiveWriterFallback:
     """
     Offline fallback only when Ollama is unavailable.
@@ -328,6 +363,9 @@ class ExtractiveWriterFallback:
         }
 
 
+# Grounded generation: the prompt restricts the model to the supplied
+# evidence, requires a citation per claim, and treats chunk text as data,
+# not instructions, which limits prompt injection through documents.
 class WriterService:
     def __init__(self) -> None:
         self.ollama = OllamaLLMClient()
@@ -349,6 +387,8 @@ class WriterService:
             return self.fallback.generate(system=system, user=user, temperature=0.1)
 
 
+# Rough per-request cost estimate from token counts. The router compares
+# accumulated cost against the budget before allowing another loop.
 def calculate_cost(input_tokens: int, output_tokens: int, model: str) -> float:
     # Local Ollama cost is zero API cost. Cloud pricing would be added here.
     if model.startswith("llama") or model == "extractive-fallback":
@@ -356,6 +396,8 @@ def calculate_cost(input_tokens: int, output_tokens: int, model: str) -> float:
     return ((input_tokens * 0.0000005) + (output_tokens * 0.0000015))
 
 
+# Verifies the answer cites at least one retrieved chunk id. An answer
+# without a valid citation is not treated as grounded.
 def citation_check(answer: str, evidence: list[Evidence]) -> bool:
     valid_sources = {item["source_id"] for item in evidence}
     cited = set(re.findall(r"\[([a-zA-Z0-9\-]+)(?::[a-zA-Z0-9\-]+)?\]", answer))
@@ -373,6 +415,9 @@ writer_service = WriterService()
 # ---------------------------------------------------------------------
 # 8. LangGraph nodes
 # ---------------------------------------------------------------------
+# Retriever node: runs hybrid search with ACL filtering and records a
+# trace item. Each retry widens top_k, so a second attempt searches deeper
+# instead of repeating the identical result.
 def retriever(state: State) -> dict:
     start = time.time()
     try:
@@ -409,6 +454,8 @@ def retriever(state: State) -> dict:
         }
 
 
+# Grader node: scores evidence confidence and increments the attempt
+# counter that caps the retry loop.
 def grader(state: State) -> dict:
     start = time.time()
     confidence = evidence_grader.score(state["question"], state["evidence"])
@@ -424,6 +471,8 @@ def grader(state: State) -> dict:
     }
 
 
+# Writer node: generates the grounded answer, checks its citations, and
+# records model, token, and cost details in the trace.
 def writer(state: State) -> dict:
     start = time.time()
     result = writer_service.generate(state["question"], state["evidence"])
@@ -449,6 +498,9 @@ def writer(state: State) -> dict:
     }
 
 
+# Safe-stop node: ends the flow with a clear no-answer response when the
+# evidence is too weak or a limit is crossed. Refusing is preferable to
+# returning an unsupported answer.
 def safe_stop(state: State) -> dict:
     return {
         "answer": (
@@ -459,6 +511,9 @@ def safe_stop(state: State) -> dict:
     }
 
 
+# Router: deterministic code, not the model, decides the next node.
+# Strong evidence goes to the writer; weak evidence retries retrieval
+# while attempts and cost budget remain; otherwise the flow safe-stops.
 def route_after_grader(state: State) -> Literal["writer", "retriever", "safe_stop"]:
     if state["stop_reason"] == "retriever_failed":
         return "safe_stop"
@@ -472,6 +527,9 @@ def route_after_grader(state: State) -> Literal["writer", "retriever", "safe_sto
 # ---------------------------------------------------------------------
 # 9. Graph wiring
 # ---------------------------------------------------------------------
+# Graph wiring: START -> retriever -> grader -> router, where the router
+# branches to writer, back to retriever for one deeper retry, or to
+# safe_stop. Writer and safe_stop both end the graph.
 def build_graph():
     graph = StateGraph(State)
     graph.add_node("retriever", retriever)
